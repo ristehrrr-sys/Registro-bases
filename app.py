@@ -2702,14 +2702,33 @@ if _valor_descarga:
     st.stop()
 
 token_qr = st.query_params.get("verificar")
+def banner_verificacion(tipo, titulo, detalle=""):
+    # Aviso grande y vistoso para la consulta publica del QR. tipo: "ok", "aviso" o "error".
+    estilos = {
+        "ok":    ("linear-gradient(135deg,#D9F7E4 0%,#B6EFCB 100%)", "#2FB866", "#0B5B2E", "#1E9E52", "\u2714"),
+        "aviso": ("linear-gradient(135deg,#FFF4D6 0%,#FFE6A3 100%)", "#E5A323", "#6B4A00", "#D18F0E", "!"),
+        "error": ("linear-gradient(135deg,#FDE3E6 0%,#F9C5CB 100%)", "#DC3545", "#7A1420", "#C42B3B", "\u2716"),
+    }
+    fondo, borde, texto, circulo, icono = estilos.get(tipo, estilos["ok"])
+    det = (f'<div style="font-size:.95rem;margin-top:2px;color:{texto};opacity:.85">{_html.escape(detalle)}</div>'
+           if detalle else "")
+    st.markdown(
+        f'<div style="display:flex;align-items:center;gap:14px;background:{fondo};border:2px solid {borde};'
+        f'border-radius:16px;padding:16px 18px;margin:8px 0 14px 0;box-shadow:0 4px 14px rgba(0,0,0,.08)">'
+        f'<div style="flex:0 0 auto;width:48px;height:48px;border-radius:50%;background:{circulo};color:#fff;'
+        f'display:flex;align-items:center;justify-content:center;font-size:1.6rem;font-weight:700;'
+        f'box-shadow:0 2px 8px rgba(0,0,0,.18)">{icono}</div>'
+        f'<div><div style="font-size:1.3rem;font-weight:800;color:{texto};line-height:1.2">{_html.escape(titulo)}</div>'
+        f'{det}</div></div>', unsafe_allow_html=True)
+
 if token_qr:
-    st.subheader("Verificaci\u00f3n de credencial")
+    st.subheader("Verificaci\u00f3n de carnet")
     try:
         cred = obtener_credencial(str(token_qr))
         if not cred:
-            st.error("C\u00f3digo no v\u00e1lido o credencial no encontrada.")
+            banner_verificacion("error", "C\u00f3digo no v\u00e1lido", "No se encontr\u00f3 este carnet.")
         elif cred["estado"] != "vigente":
-            st.warning("Esta credencial no est\u00e1 vigente.")
+            banner_verificacion("aviso", "Carnet no vigente", "Este carnet ya no est\u00e1 activo.")
         else:
             fila = (supabase.table("integrantes_base")
                     .select("nombres,apellidos,cargo,base_id,dni,foto_url")
@@ -2719,7 +2738,7 @@ if token_qr:
             else:
                 persona = fila[0]
                 nombres_bases = [b["nombre_base"] for b in datos_bases_por_dni(persona["dni"])]
-                st.success("Credencial vigente")
+                banner_verificacion("ok", "VIGENTE")
                 png = None
                 if cred.get("plantilla_id") and APP_PUBLIC_URL:
                     try:
@@ -2743,7 +2762,7 @@ if token_qr:
                     st.write(f"**Cargo:** {persona.get('cargo') or 'Sin cargo'}")
                     st.write(f"**Bases:** {', '.join(nombres_bases) if nombres_bases else 'No especificadas'}")
                 if png:
-                    st.image(png, caption="Credencial", use_container_width=True)
+                    st.image(png, caption="Carnet", use_container_width=True)
                 st.caption(f"Emitida el {str(cred.get('emitida_en', ''))[:10]}. "
                            "Por privacidad, esta consulta p\u00fablica no muestra el DNI ni el tel\u00e9fono.")
     except Exception as e:
@@ -3498,6 +3517,22 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                 with st.expander("Secretarios generales por base", expanded=False):
                     df_sg = pd.DataFrame(filas_sg)[["Base", "Provincia", "Distrito", "Secretario(a) general", "Celular"]]
                     st.dataframe(df_sg.sort_values(["Provincia", "Base"]), use_container_width=True, hide_index=True)
+                with st.expander("Enviar por WhatsApp a los secretarios generales", expanded=False):
+                    if not APP_PUBLIC_URL:
+                        st.warning("Falta configurar APP_PUBLIC_URL: el mensaje saldr\u00e1 sin enlace de descarga.")
+                    _hay_sg = False
+                    for b in sorted(bases_f, key=lambda x: str(x.get("nombre_base", "")).lower())[:300]:
+                        for f in sg_por_base.get(b["id"], []):
+                            _hay_sg = True
+                            _msg = mensaje_secretario_whatsapp(nombre_completo(f), b.get("nombre_base", ""))
+                            _enl = enlace_whatsapp(f.get("celular"), _msg)
+                            _nom_b = _html.escape(str(b.get("nombre_base", "")).replace('"', ""))
+                            if _enl:
+                                st.markdown(f"**{_nom_b}** \u00b7 {_html.escape(nombre_completo(f))} \u00b7 [Abrir WhatsApp]({_enl})")
+                            else:
+                                st.markdown(f"**{_nom_b}** \u00b7 {_html.escape(nombre_completo(f))} \u00b7 sin celular v\u00e1lido")
+                    if not _hay_sg:
+                        st.info("No hay secretarios generales registrados en esta selecci\u00f3n.")
                 st.download_button(
                     "Descargar Excel solo de secretarios generales",
                     excel_bytes(dataframe_secretarios(bases_f, integ_f), "Secretarios generales",
