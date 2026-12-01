@@ -1628,6 +1628,16 @@ def contactos_del_lote(resultados, mapa_bases, integrantes):
         })
     return salida
 
+def mensaje_secretario_whatsapp(nombre, base):
+    # Mensaje para el/la secretario(a) general: incluye el enlace general de descarga de carnets.
+    base_limpia = re.sub(r'["\u201c\u201d]+', "", str(base or "")).strip()
+    general = f"{APP_PUBLIC_URL}/?carnet=1" if APP_PUBLIC_URL else ""
+    texto = f"Hola {nombre}, te env\u00edo los carnets de la base {base_limpia}."
+    if general:
+        texto += (" Para descargar su carnet, cada integrante debe entrar a este enlace "
+                  f"y escribir su DNI: {general}")
+    return texto
+
 def dataframe_contactos_lote(contactos):
     filas = []
     for c in contactos:
@@ -1635,7 +1645,7 @@ def dataframe_contactos_lote(contactos):
         if not c["sg"]:
             filas.append({**base, "Secretario(a) general": "Sin registrar", "Celular": "", "WhatsApp": "", "Enlace de WhatsApp": ""})
         for s_ in c["sg"]:
-            msg = f"Hola {s_['nombre']}, te env\u00edo las credenciales de la base {c['base']}."
+            msg = mensaje_secretario_whatsapp(s_["nombre"], c["base"])
             filas.append({**base, "Secretario(a) general": s_["nombre"], "Celular": s_["celular"],
                           "WhatsApp": ("+" + s_["wa"]) if s_["wa"] else "",
                           "Enlace de WhatsApp": enlace_whatsapp(s_["celular"], msg)})
@@ -1662,7 +1672,7 @@ def mostrar_contactos_lote(contactos):
                 if not c["sg"]:
                     st.caption("Sin secretario(a) general registrado")
                 for s_ in c["sg"]:
-                    msg = f"Hola {s_['nombre']}, te env\u00edo las credenciales de la base {c['base']}."
+                    msg = mensaje_secretario_whatsapp(s_["nombre"], c["base"])
                     enlace = enlace_whatsapp(s_["celular"], msg)
                     if enlace:
                         st.markdown(f"{_html.escape(s_['nombre'])} \u00b7 +{s_['wa']} \u00b7 [Abrir WhatsApp]({enlace})")
