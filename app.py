@@ -2703,23 +2703,23 @@ if _valor_descarga:
 
 token_qr = st.query_params.get("verificar")
 def banner_verificacion(tipo, titulo, detalle=""):
-    # Aviso grande y vistoso para la consulta publica del QR. tipo: "ok", "aviso" o "error".
+    # Aviso compacto para la consulta publica del QR. Ocupa solo lo que necesita su texto.
+    # tipo: "ok", "aviso" o "error".
     estilos = {
-        "ok":    ("linear-gradient(135deg,#D9F7E4 0%,#B6EFCB 100%)", "#2FB866", "#0B5B2E", "#1E9E52", "\u2714"),
-        "aviso": ("linear-gradient(135deg,#FFF4D6 0%,#FFE6A3 100%)", "#E5A323", "#6B4A00", "#D18F0E", "!"),
-        "error": ("linear-gradient(135deg,#FDE3E6 0%,#F9C5CB 100%)", "#DC3545", "#7A1420", "#C42B3B", "\u2716"),
+        "ok":    ("#C6F2D6", "#2FB866", "#0B5B2E", "#1E9E52", "\u2714"),
+        "aviso": ("#FFEDB8", "#E5A323", "#6B4A00", "#D18F0E", "!"),
+        "error": ("#F9D0D5", "#DC3545", "#7A1420", "#C42B3B", "\u2716"),
     }
     fondo, borde, texto, circulo, icono = estilos.get(tipo, estilos["ok"])
-    det = (f'<div style="font-size:.95rem;margin-top:2px;color:{texto};opacity:.85">{_html.escape(detalle)}</div>'
+    det = (f'<div style="font-size:.8rem;color:{texto};margin-top:1px">{_html.escape(detalle)}</div>'
            if detalle else "")
     st.markdown(
-        f'<div style="display:flex;align-items:center;gap:14px;background:{fondo};border:2px solid {borde};'
-        f'border-radius:16px;padding:16px 18px;margin:8px 0 14px 0;box-shadow:0 4px 14px rgba(0,0,0,.08)">'
-        f'<div style="flex:0 0 auto;width:48px;height:48px;border-radius:50%;background:{circulo};color:#fff;'
-        f'display:flex;align-items:center;justify-content:center;font-size:1.6rem;font-weight:700;'
-        f'box-shadow:0 2px 8px rgba(0,0,0,.18)">{icono}</div>'
-        f'<div><div style="font-size:1.3rem;font-weight:800;color:{texto};line-height:1.2">{_html.escape(titulo)}</div>'
-        f'{det}</div></div>', unsafe_allow_html=True)
+        f'<div style="display:inline-flex;align-items:center;gap:8px;background:{fondo};border:1.5px solid {borde};'
+        f'border-radius:10px;padding:6px 16px 6px 10px;margin:6px 0 10px 0;max-width:100%">'
+        f'<div style="flex:0 0 auto;width:24px;height:24px;border-radius:50%;background:{circulo};color:#fff;'
+        f'display:flex;align-items:center;justify-content:center;font-size:.9rem;font-weight:700">{icono}</div>'
+        f'<div><div style="font-size:1rem;font-weight:700;color:{texto};letter-spacing:.5px;line-height:1.2">'
+        f'{_html.escape(titulo)}</div>{det}</div></div>', unsafe_allow_html=True)
 
 if token_qr:
     st.subheader("Verificaci\u00f3n de carnet")
