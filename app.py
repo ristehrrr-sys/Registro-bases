@@ -2703,7 +2703,7 @@ if _valor_descarga:
 
 token_qr = st.query_params.get("verificar")
 def banner_verificacion(tipo, titulo, detalle=""):
-    # Aviso compacto para la consulta publica del QR. Ocupa solo lo que necesita su texto.
+    # Aviso para la consulta publica del QR: barra de todo el ancho pero baja (poco grosor).
     # tipo: "ok", "aviso" o "error".
     estilos = {
         "ok":    ("#C6F2D6", "#2FB866", "#0B5B2E", "#1E9E52", "\u2714"),
@@ -2714,8 +2714,8 @@ def banner_verificacion(tipo, titulo, detalle=""):
     det = (f'<div style="font-size:.8rem;color:{texto};margin-top:1px">{_html.escape(detalle)}</div>'
            if detalle else "")
     st.markdown(
-        f'<div style="display:inline-flex;align-items:center;gap:8px;background:{fondo};border:1.5px solid {borde};'
-        f'border-radius:10px;padding:6px 16px 6px 10px;margin:6px 0 10px 0;max-width:100%">'
+        f'<div style="display:flex;align-items:center;gap:8px;background:{fondo};border:1.5px solid {borde};'
+        f'border-radius:10px;padding:6px 10px;margin:6px 0 10px 0">'
         f'<div style="flex:0 0 auto;width:24px;height:24px;border-radius:50%;background:{circulo};color:#fff;'
         f'display:flex;align-items:center;justify-content:center;font-size:.9rem;font-weight:700">{icono}</div>'
         f'<div><div style="font-size:1rem;font-weight:700;color:{texto};letter-spacing:.5px;line-height:1.2">'
