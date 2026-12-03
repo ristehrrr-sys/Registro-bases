@@ -1197,6 +1197,24 @@ def foto_revision_disponible():
         _REVISION_OK = False
     return _REVISION_OK
  
+_CARNET_FOTOS_OK = False
+SQL_CARNET_FOTOS = ("alter table integrantes_base add column if not exists foto_fecha timestamptz;\n"
+                    "alter table credenciales add column if not exists foto_url_en_carnet text;\n"
+                    "notify pgrst, 'reload schema';")
+def carnet_fotos_disponible():
+    # Comprueba (una vez) si existen las columnas que registran cuando se subio cada foto
+    # y con que foto se descargo cada carnet.
+    global _CARNET_FOTOS_OK
+    if _CARNET_FOTOS_OK:
+        return True
+    try:
+        supabase.table("integrantes_base").select("foto_fecha").limit(1).execute()
+        supabase.table("credenciales").select("foto_url_en_carnet").limit(1).execute()
+        _CARNET_FOTOS_OK = True
+    except Exception:
+        _CARNET_FOTOS_OK = False
+    return _CARNET_FOTOS_OK
+
 def rechazar_foto(integrante, motivo):
     # Marca la foto como rechazada y la elimina del almacenamiento para liberar espacio.
     # Los datos de la persona (nombres, DNI, etc.) se conservan.
@@ -1402,6 +1420,8 @@ def guardar_edicion_integrante(orig, datos, foto=None, quitar_foto=False):
         datos["foto_url"] = subir_archivo(BUCKET_FOTOS, path, _bytes, "image/jpeg")
         if foto_revision_disponible():
             datos.update({"foto_estado": "pendiente", "foto_aviso": aviso_de_rostro(_bytes), "foto_motivo": None})
+        if carnet_fotos_disponible():
+            datos["foto_fecha"] = datetime.now(timezone.utc).isoformat()
     elif quitar_foto:
         datos["foto_url"] = None
     supabase.table("integrantes_base").update(datos).eq("id", orig["id"]).execute()
@@ -2463,7 +2483,8 @@ def _armar_carnet_propio(dni):
     nombre = (f'{nombre_archivo_seguro(persona.get("apellidos", ""))}_'
               f'{nombre_archivo_seguro(persona.get("nombres", ""))}_{nombre_archivo_seguro(dni)}')
     return "ok", {"frente": frente, "reverso": reverso, "nombre": nombre,
-                  "cred_id": cred["id"], "descargas": int(cred.get("descargas") or 0)}
+                  "cred_id": cred["id"], "descargas": int(cred.get("descargas") or 0),
+                  "foto_url": persona.get("foto_url") or ""}
 
 
 # ---------------------------------------------------------------------
@@ -2485,6 +2506,12 @@ def mensaje_carnet_whatsapp(integrante, enlace):
     primer_nombre = (str(integrante.get("nombres") or "").split() or [""])[0].title()
     saludo = f"Hola {primer_nombre}" if primer_nombre else "Hola"
     return f"{saludo}, para descargar tu carnet entra a este enlace y escribe tu DNI: {enlace}"
+
+def mensaje_carnet_actualizado_whatsapp(nombres, enlace):
+    primer_nombre = (str(nombres or "").split() or [""])[0].title()
+    saludo = f"Hola {primer_nombre}" if primer_nombre else "Hola"
+    return (f"{saludo}, ya actualizamos tu carnet con tu foto. "
+            f"Para descargarlo entra a este enlace y escribe tu DNI: {enlace}")
 
 MAX_DESCARGAS = 2   # veces que cada persona puede descargar su carnet. Al llegar a este numero queda ENTREGADO y todo se bloquea.
 
@@ -2607,9 +2634,12 @@ def _contar_descarga(cred_id, clave):
     try:
         act = (supabase.table("credenciales").select("descargas").eq("id", cred_id).limit(1).execute().data or [])
         n = int((act[0].get("descargas") if act else 0) or 0)
-        supabase.table("credenciales").update(
-            {"descargas": n + 1, "ultima_descarga": datetime.now(timezone.utc).isoformat()}
-        ).eq("id", cred_id).execute()
+        cambios = {"descargas": n + 1, "ultima_descarga": datetime.now(timezone.utc).isoformat()}
+        d_ = st.session_state.get(clave)
+        if d_ is not None and carnet_fotos_disponible():
+            # "" = se descargo sin foto; si no, la URL de la foto que llevaba el carnet.
+            cambios["foto_url_en_carnet"] = d_.get("foto_url") or ""
+        supabase.table("credenciales").update(cambios).eq("id", cred_id).execute()
     except Exception:
         logger.exception("No se pudo registrar la descarga del carnet")
     d = st.session_state.get(clave)
@@ -2888,7 +2918,7 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
         sub = ""
         sub_opciones = {
             "Bases": ["Integrantes", "Crear base", "Administrar"],
-            "Credenciales": ["Una persona", "Varias personas", "Generadas", "Entregas"],
+            "Credenciales": ["Una persona", "Varias personas", "Generadas", "Entregas", "Actualizar con foto"],
         }
         if panel in sub_opciones:
             st.markdown('<div class="sidebar-section-label">Sección</div>', unsafe_allow_html=True)
@@ -2904,6 +2934,7 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                 "Varias personas": "👥  Varias personas",
                 "Generadas": "📋  Generadas",
                 "Entregas": "📦  Entregas",
+                "Actualizar con foto": "📷  Actualizar con foto",
             }
             sub = st.radio(
                 "Submenú",
@@ -3880,6 +3911,160 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
             except Exception as e:
                 error_supabase("No se pudo completar la generaci\u00f3n de varias credenciales.", e)
  
+    if panel == "Credenciales" and sub == "Actualizar con foto":
+        st.subheader("\U0001f4f7 Fotos subidas y carnets por actualizar")
+        st.caption("Aquí ves quién ya subió su foto y a quién hay que actualizarle el carnet. "
+                   "El carnet se arma con la foto actual cada vez que se descarga, con el mismo QR de siempre.")
+        if not carnet_fotos_disponible():
+            st.info("Para usar esta sección, ejecuta una vez este SQL en Supabase (SQL Editor) y vuelve a abrir esta pantalla.")
+            st.code(SQL_CARNET_FOTOS, language="sql")
+        else:
+            try:
+                msg_af = st.session_state.pop("msg_act_foto", None)
+                if msg_af:
+                    st.success(msg_af)
+                mapa_b = {b["id"]: b for b in cargar_bases()}
+                gente = traer_todo(lambda: supabase.table("integrantes_base")
+                                   .select("id,base_id,nombres,apellidos,dni,celular,foto_url,foto_estado,foto_fecha")
+                                   .order("apellidos").order("id"))
+                creds_af = traer_todo(lambda: supabase.table("credenciales")
+                                      .select("id,persona_key,estado,token_hash,descargas,ultima_descarga,foto_url_en_carnet")
+                                      .order("id"))
+                por_clave_af = {c["persona_key"]: c for c in creds_af}
+                filas_af = []
+                for p_ in gente:
+                    if not p_.get("foto_url"):
+                        continue
+                    d = str(p_.get("dni", "")).strip()
+                    c = por_clave_af.get(clave_persona(d)) or por_clave_af.get(clave_persona_legacy(d))
+                    n_desc = int((c or {}).get("descargas") or 0)
+                    if not c:
+                        situacion = "Sin carnet"
+                    elif c.get("estado") != "vigente":
+                        situacion = "Carnet revocado"
+                    elif n_desc == 0:
+                        situacion = "Pendiente de descarga"
+                    elif (c.get("foto_url_en_carnet") or "") == p_["foto_url"]:
+                        situacion = "Al día"
+                    else:
+                        situacion = "Actualizar"
+                    fecha_f = ""
+                    if p_.get("foto_fecha"):
+                        try:
+                            from datetime import timedelta
+                            dt_f = datetime.fromisoformat(str(p_["foto_fecha"]).replace("Z", "+00:00"))
+                            fecha_f = dt_f.astimezone(timezone(timedelta(hours=-5))).strftime("%d/%m/%Y %H:%M")
+                        except Exception:
+                            fecha_f = str(p_["foto_fecha"])[:16]
+                    filas_af.append({
+                        "_dni": d, "_cred": c, "_p": p_, "_ord": str(p_.get("foto_fecha") or ""),
+                        "Foto": p_["foto_url"],
+                        "Apellidos": p_.get("apellidos", ""), "Nombres": p_.get("nombres", ""), "DNI": d,
+                        "Base": mapa_b.get(p_.get("base_id"), {}).get("nombre_base", ""),
+                        "Foto subida": fecha_f or "—",
+                        "Revisión de foto": (p_.get("foto_estado") or "pendiente").capitalize(),
+                        "Situación del carnet": situacion,
+                        "Descargas": f"{n_desc} de {MAX_DESCARGAS}" if c else "",
+                    })
+                total_gente = len(gente)
+                n_con = len(filas_af)
+                n_act = sum(1 for f in filas_af if f["Situación del carnet"] == "Actualizar")
+                n_ok = sum(1 for f in filas_af if f["Situación del carnet"] == "Al día")
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Con foto", n_con)
+                m2.metric("Sin foto", total_gente - n_con)
+                m3.metric("Carnet por actualizar", n_act)
+                m4.metric("Carnet al día", n_ok)
+                if not n_con:
+                    st.info("Todavía nadie ha subido su foto.")
+                else:
+                    f1, f2 = st.columns(2)
+                    base_af = f1.selectbox("Base", ["Todas"] + sorted({f["Base"] for f in filas_af}), key="af_base")
+                    sit_af = f2.selectbox("Situación del carnet",
+                                          ["Todas", "Actualizar", "Pendiente de descarga", "Al día", "Sin carnet", "Carnet revocado"],
+                                          key="af_sit")
+                    busca_af = st.text_input("Buscar por nombre o DNI", key="af_buscar").strip().lower()
+                    vistas_af = [f for f in filas_af
+                                 if (base_af == "Todas" or f["Base"] == base_af)
+                                 and (sit_af == "Todas" or f["Situación del carnet"] == sit_af)
+                                 and (not busca_af or busca_af in f"{f['Apellidos']} {f['Nombres']} {f['DNI']}".lower())]
+                    # Las fotos subidas más recientemente primero (las antiguas, sin fecha, al final).
+                    vistas_af.sort(key=lambda f: f["_ord"], reverse=True)
+                    cols_af = ["Foto", "Apellidos", "Nombres", "DNI", "Base", "Foto subida",
+                               "Revisión de foto", "Situación del carnet", "Descargas"]
+                    st.write(f"**{len(vistas_af)}** persona(s)")
+                    if vistas_af:
+                        df_af = pd.DataFrame(vistas_af)[cols_af]
+                        st.dataframe(df_af.head(300), use_container_width=True, hide_index=True,
+                                     column_config={"Foto": st.column_config.ImageColumn("Foto", width="small")})
+                        if len(vistas_af) > 300:
+                            st.caption("Se muestran las primeras 300. Usa los filtros para ver las demás.")
+                        st.download_button("Descargar esta lista (Excel)",
+                                           excel_bytes(df_af.drop(columns=["Foto"]), "Fotos y carnets",
+                                                       titulo="Fotos subidas y estado del carnet"),
+                                           "fotos_y_carnets.xlsx", MIME_XLSX, key="dl_fotos_carnets")
+                    st.caption("«Actualizar»: ya descargó su carnet antes de tener esta foto (o antes de que se registrara con qué foto). "
+                               "«Pendiente de descarga»: aún no lo baja, así que saldrá con su foto sin hacer nada más. "
+                               "«Sin carnet»: saldrá con su foto cuando generes su credencial.")
+
+                    # ---- Habilitar de nuevo a quienes necesitan el carnet actualizado ----
+                    por_actualizar = [f for f in vistas_af if f["Situación del carnet"] == "Actualizar"]
+                    st.divider()
+                    st.markdown("**Habilitar para que descarguen su carnet actualizado**")
+                    if not por_actualizar:
+                        st.info("No hay carnets por actualizar con este filtro.")
+                    else:
+                        et_act = {f'{f["Apellidos"]}, {f["Nombres"]} · DNI {f["DNI"]}': f for f in por_actualizar[:300]}
+                        n_sel = st.session_state.get("af_sel_n", 0)
+                        todos_act = st.checkbox(f"Seleccionar todos los que se muestran como «Actualizar» ({len(et_act)})",
+                                                key=f"af_todos_{n_sel}")
+                        elegidos_af = st.multiselect("Personas", list(et_act.keys()),
+                                                     default=list(et_act.keys()) if todos_act else [],
+                                                     key=f"af_multi_{n_sel}_{todos_act}")
+                        st.caption("Al habilitar, se reinician sus descargas y se desbloquea su enlace. "
+                                   "Después envíales el mensaje de WhatsApp de abajo.")
+                        if st.button(f"Habilitar a {len(elegidos_af)} persona(s)", type="primary",
+                                     disabled=not elegidos_af, key=f"af_hab_{n_sel}"):
+                            ids_h = [et_act[e]["_cred"]["id"] for e in elegidos_af]
+                            for k in range(0, len(ids_h), 100):
+                                supabase.table("credenciales").update({"descargas": 0, "fallos_enlace": 0}) \
+                                    .in_("id", ids_h[k:k + 100]).execute()
+                            st.session_state["af_sel_n"] = n_sel + 1
+                            st.session_state["msg_act_foto"] = (f"{len(ids_h)} persona(s) habilitadas. "
+                                                                "Ya pueden descargar su carnet con la foto nueva.")
+                            st.rerun()
+
+                    # ---- Mensajes de WhatsApp ----
+                    listos = [f for f in vistas_af
+                              if f["Situación del carnet"] in ("Actualizar", "Pendiente de descarga")
+                              and f["_cred"] and token_reproducible(f["_dni"], f["_cred"])]
+                    with st.expander(f"Enviar aviso por WhatsApp ({len(listos)})"):
+                        if not APP_PUBLIC_URL:
+                            st.warning("Falta APP_PUBLIC_URL en Secrets: sin ella no se pueden crear los enlaces.")
+                        elif not listos:
+                            st.info("No hay personas con enlace disponible en este filtro.")
+                        else:
+                            st.caption("Habilita primero a quienes figuran como «Actualizar»; si no, su enlace puede decir que ya se entregó.")
+                            filas_wa = []
+                            for f in listos[:200]:
+                                enlace_p = enlace_descarga(f["_dni"], f["_cred"]["id"])
+                                url_wa = enlace_whatsapp(f["_p"].get("celular"),
+                                                         mensaje_carnet_actualizado_whatsapp(f["Nombres"], enlace_p))
+                                etiqueta = f'{_html.escape(str(f["Apellidos"]))}, {_html.escape(str(f["Nombres"]))}'
+                                st.markdown(f"{etiqueta} · " + (f"[Enviar por WhatsApp]({url_wa})" if url_wa else "sin celular válido"))
+                                filas_wa.append({"Apellidos": f["Apellidos"], "Nombres": f["Nombres"], "DNI": f["DNI"],
+                                                 "Base": f["Base"], "Celular": f["_p"].get("celular", ""),
+                                                 "Situación del carnet": f["Situación del carnet"],
+                                                 "Link personal": enlace_p, "WhatsApp": url_wa})
+                            if len(listos) > 200:
+                                st.caption("Se muestran las primeras 200. Usa los filtros para ver las demás.")
+                            st.download_button("Descargar lista con enlaces (Excel)",
+                                               excel_bytes(pd.DataFrame(filas_wa), "Enlaces", titulo="Aviso de carnet actualizado"),
+                                               "avisos_carnet_actualizado.xlsx", MIME_XLSX, key="dl_avisos_carnet")
+                            st.caption("Trata este Excel como confidencial.")
+            except Exception as e:
+                error_supabase("No se pudo cargar la sección de fotos y carnets.", e)
+
     if panel == "Credenciales" and sub == "Entregas":
         st.subheader("\U0001f4e6 Entrega de carnets")
         st.caption("Se llena sola: cuando alguien descarga su carnet queda como \u00abEntregado\u00bb, con fecha y hora.")
@@ -4164,6 +4349,8 @@ if st.session_state.base_id is not None:
                             url_foto = subir_archivo(BUCKET_FOTOS, path, datos_foto, "image/jpeg")
                             if foto_revision_disponible():
                                 extra_foto = {"foto_estado": "pendiente", "foto_aviso": aviso_de_rostro(datos_foto)}
+                            if carnet_fotos_disponible():
+                                extra_foto["foto_fecha"] = datetime.now(timezone.utc).isoformat()
                         supabase.table("integrantes_base").insert({
                             "base_id": base_id, "nombres": nombres.strip(),
                             "apellidos": apellidos.strip(), "dni": dni.strip(),
