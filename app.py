@@ -2551,7 +2551,7 @@ def registro_entregas(base_id=None):
                       "Distrito": b.get("distrito") or "", "Apellidos": p_.get("apellidos", ""),
                       "Nombres": p_.get("nombres", ""), "DNI": d, "Cargo": p_.get("cargo") or "",
                       "Estado": estado, "Descargas": f"{n} de {MAX_DESCARGAS}" if c else "",
-                      "Última descarga": fecha})
+                      "Última descarga": fecha, "_cred": (c or {}).get("id")})
     return filas
 
 def envios_whatsapp_base(base_id):
@@ -3719,11 +3719,11 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                     st.image(st.session_state["credencial_generada"], caption="Vista previa")
                     nombre_archivo = st.session_state.get("credencial_nombre", "credencial")
                     st.download_button("Descargar credencial frontal (PNG)",
-                        st.session_state["credencial_generada"], f"credencial_{nombre_archivo}.png", "image/png")
+                        st.session_state["credencial_generada"], f"carnet_{nombre_archivo}.png", "image/png")
                     if st.session_state.get("credencial_reverso"):
                         st.image(st.session_state["credencial_reverso"], caption="Reverso")
                         st.download_button("Descargar reverso (PNG)",
-                            st.session_state["credencial_reverso"], f"credencial_{nombre_archivo}_reverso.png", "image/png")
+                            st.session_state["credencial_reverso"], f"carnet_{nombre_archivo}_reverso.png", "image/png")
                     try:
                         from reportlab.pdfgen import canvas
                         from reportlab.lib.utils import ImageReader
@@ -3742,7 +3742,7 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                             c.showPage()
                         c.save()
                         st.download_button("Descargar credencial (PDF)", pdf.getvalue(),
-                                           f"credencial_{nombre_archivo}.pdf", "application/pdf")
+                                           f"carnet_{nombre_archivo}.pdf", "application/pdf")
                     except Exception as e:
                         logger.warning("PDF no disponible: %r", e)
                         st.caption("El PDF no est\u00e1 disponible en este momento. Puedes usar las im\u00e1genes PNG.")
@@ -3904,23 +3904,23 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                         d0, d1, d2, d3 = st.columns(4)
                         if archivos.get("pdfs_ind"):
                             d0.download_button("Descargar ZIP de PDFs (uno por persona)", archivos["pdfs_ind"],
-                                               f'credenciales_pdf_{archivos["sello"]}.zip', "application/zip",
+                                               f'carnets_pdf_{archivos["sello"]}.zip', "application/zip",
                                                key="dl_lote_pdfs_ind", on_click=_liberar_lote)
                         if archivos.get("zip"):
                             d1.download_button("Descargar ZIP (PNG)", archivos["zip"],
-                                               f'credenciales_{archivos["sello"]}.zip', "application/zip",
+                                               f'carnets_{archivos["sello"]}.zip', "application/zip",
                                                key="dl_lote_zip", on_click=_liberar_lote)
                         if archivos.get("zip_jpg"):
                             d1.download_button("Descargar ZIP (JPG 90)", archivos["zip_jpg"],
-                                               f'credenciales_jpg_{archivos["sello"]}.zip', "application/zip",
+                                               f'carnets_jpg_{archivos["sello"]}.zip', "application/zip",
                                                key="dl_lote_zip_jpg", on_click=_liberar_lote)
                         if archivos.get("pdf"):
                             d2.download_button("Descargar PDF", archivos["pdf"],
-                                               f'credenciales_{archivos["sello"]}.pdf', "application/pdf",
+                                               f'carnets_{archivos["sello"]}.pdf', "application/pdf",
                                                key="dl_lote_pdf", on_click=_liberar_lote)
                         if archivos.get("a4"):
                             d3.download_button("Descargar PDF A4 (imprimir)", archivos["a4"],
-                                               f'credenciales_A4_{archivos["sello"]}.pdf', "application/pdf",
+                                               f'carnets_A4_{archivos["sello"]}.pdf', "application/pdf",
                                                key="dl_lote_a4", on_click=_liberar_lote)
                         if archivos.get("sin_pdf"):
                             st.caption("Los PDF requieren instalar reportlab (agr\u00e9galo a requirements.txt).")
@@ -4137,6 +4137,9 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
         st.subheader("\U0001f4e6 Entrega de carnets")
         st.caption("Se llena sola: cuando alguien descarga su carnet queda como \u00abEntregado\u00bb, con fecha y hora.")
         try:
+            msg_ent = st.session_state.pop("msg_entregas", None)
+            if msg_ent:
+                st.success(msg_ent)
             filas_e = registro_entregas()
             if not filas_e:
                 st.info("A\u00fan no hay integrantes registrados.")
@@ -4159,11 +4162,34 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                 st.markdown("**Resumen por base**")
                 st.dataframe(res, use_container_width=True, hide_index=True)
                 vista_e = df_b if est_e == "Todos" else df_b[df_b["Estado"] == est_e]
+                vista_vis = vista_e.drop(columns=["_cred"], errors="ignore")
                 st.markdown(f"**Detalle** \u00b7 {len(vista_e)} persona(s)")
-                st.dataframe(vista_e, use_container_width=True, hide_index=True)
+                st.dataframe(vista_vis, use_container_width=True, hide_index=True)
                 st.download_button("Descargar este registro (Excel)",
-                                   excel_bytes(vista_e, "Entregas", titulo="Registro de entrega de carnets"),
+                                   excel_bytes(vista_vis, "Entregas", titulo="Registro de entrega de carnets"),
                                    "registro_entregas.xlsx", MIME_XLSX, key="dl_entregas")
+
+                # ---- Habilitar de una vez a quienes tienen el enlace bloqueado (respeta el filtro de Base) ----
+                bloq_e = df_b[(df_b["Estado"] == "Bloqueado") & df_b["_cred"].notna()]
+                st.divider()
+                st.markdown("**Enlaces bloqueados**")
+                if bloq_e.empty:
+                    st.caption("No hay enlaces bloqueados" + ("" if base_e == "Todas" else f" en {base_e}") + ".")
+                else:
+                    st.caption(f"{len(bloq_e)} persona(s) con el enlace bloqueado por DNI incorrecto"
+                               + ("" if base_e == "Todas" else f" en {base_e}") + ". "
+                               "Al habilitar se borran sus intentos fallidos y podr\u00e1n escribir su DNI de nuevo con el mismo enlace.")
+                    with st.expander("Ver qui\u00e9nes son"):
+                        st.dataframe(bloq_e[["Base", "Apellidos", "Nombres", "DNI"]], use_container_width=True, hide_index=True)
+                    if st.button(f"Habilitar a las {len(bloq_e)} persona(s) bloqueadas", type="primary", key="ent_hab_bloq"):
+                        # pandas vuelve decimales los ids si hay filas sin carnet (12 -> 12.0): se devuelven a entero
+                        ids_b = [int(x) if isinstance(x, float) else x for x in bloq_e["_cred"].tolist()]
+                        for k in range(0, len(ids_b), 100):
+                            supabase.table("credenciales").update({"descargas": 0, "fallos_enlace": 0}) \
+                                .in_("id", ids_b[k:k + 100]).execute()
+                        st.session_state["msg_entregas"] = (f"{len(ids_b)} persona(s) habilitadas. "
+                                                            "Ya pueden escribir su DNI de nuevo con el mismo enlace.")
+                        st.rerun()
         except Exception as e:
             error_supabase("No se pudo cargar el registro de entregas.", e)
 
