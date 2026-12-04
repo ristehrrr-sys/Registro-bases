@@ -3950,7 +3950,7 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                                    .select("id,base_id,nombres,apellidos,dni,celular,foto_url,foto_estado,foto_fecha")
                                    .order("apellidos").order("id"))
                 creds_af = traer_todo(lambda: supabase.table("credenciales")
-                                      .select("id,persona_key,estado,token_hash,descargas,ultima_descarga,foto_url_en_carnet")
+                                      .select("id,integrante_id,persona_key,estado,token_hash,descargas,ultima_descarga,foto_url_en_carnet")
                                       .order("id"))
                 por_clave_af = {c["persona_key"]: c for c in creds_af}
                 filas_af = []
@@ -3997,6 +3997,50 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                 m2.metric("Sin foto", total_gente - n_con)
                 m3.metric("Carnet por actualizar", n_act)
                 m4.metric("Carnet al día", n_ok)
+                # ---- DNI repetidos en varias bases (se calcula con los datos ya cargados) ----
+                por_dni_af = {}
+                for p_ in gente:
+                    d_ = str(p_.get("dni", "")).strip()
+                    if d_:
+                        por_dni_af.setdefault(d_, []).append(p_)
+                repetidos_af = {d_: v for d_, v in por_dni_af.items() if len(v) > 1}
+                st.caption(f"{total_gente} registros = {len(por_dni_af)} personas distintas (por DNI). "
+                           "Las cifras de arriba cuentan registros: quien está en dos bases cuenta dos veces.")
+                with st.expander(f"DNI repetidos en varias bases ({len(repetidos_af)})"):
+                    if not repetidos_af:
+                        st.success("No hay DNI repetidos entre bases.")
+                    else:
+                        st.caption("Una persona en dos bases tiene dos registros, pero un solo carnet. El carnet usa la foto del "
+                                   "registro con el que se emitió. Si ese registro no tiene foto y el otro sí, saldrá sin foto.")
+                        filas_rep = []
+                        for d_, regs_ in repetidos_af.items():
+                            c_ = por_clave_af.get(clave_persona(d_)) or por_clave_af.get(clave_persona_legacy(d_))
+                            fila_c = next((r for r in regs_ if str(r.get("id")) == str((c_ or {}).get("integrante_id"))), None)
+                            con_foto = [r for r in regs_ if r.get("foto_url")]
+                            nombres_rep = {" ".join(f"{r.get('apellidos', '')} {r.get('nombres', '')}".upper().split()) for r in regs_}
+                            if not c_:
+                                sit_rep = "Aún sin carnet"
+                            elif fila_c is not None and not fila_c.get("foto_url") and con_foto:
+                                sit_rep = "⚠ Saldría sin foto"
+                            elif not con_foto:
+                                sit_rep = "Sin foto en ninguno"
+                            else:
+                                sit_rep = "Bien"
+                            aviso_rep = "Nombres distintos: revisar el DNI" if len(nombres_rep) > 1 else ""
+                            filas_rep.append({
+                                "DNI": d_,
+                                "Nombre": " / ".join(sorted(nombres_rep)),
+                                "Bases": ", ".join(mapa_b.get(r.get("base_id"), {}).get("nombre_base", "?") for r in regs_),
+                                "Con foto": f"{len(con_foto)} de {len(regs_)}",
+                                "Base del carnet": mapa_b.get((fila_c or {}).get("base_id"), {}).get("nombre_base", "—"),
+                                "Situación": sit_rep, "Aviso": aviso_rep,
+                            })
+                        filas_rep.sort(key=lambda f: (f["Situación"] != "⚠ Saldría sin foto", not f["Aviso"], f["DNI"]))
+                        df_rep = pd.DataFrame(filas_rep)
+                        st.dataframe(df_rep, use_container_width=True, hide_index=True)
+                        st.download_button("Descargar DNI repetidos (Excel)",
+                                           excel_bytes(df_rep, "DNI repetidos", titulo="DNI repetidos en varias bases"),
+                                           "dni_repetidos.xlsx", MIME_XLSX, key="dl_dni_repetidos")
                 if not n_con:
                     st.info("Todavía nadie ha subido su foto.")
                 else:
