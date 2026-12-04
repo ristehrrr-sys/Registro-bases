@@ -2557,8 +2557,11 @@ def registro_entregas(base_id=None):
 def envios_whatsapp_base(base_id):
     """Integrantes de una base con carnet vigente: links y enlaces de WhatsApp listos para enviar."""
     personas = cargar_integrantes(base_id)
-    creds = traer_todo(lambda: supabase.table("credenciales")
-                       .select("id,persona_key,estado,token_hash,descargas,fallos_enlace,habilitaciones").order("id"))
+    foto_ok = carnet_fotos_disponible()
+    campos_c = "id,persona_key,estado,token_hash,descargas,fallos_enlace,habilitaciones,ultima_descarga"
+    if foto_ok:
+        campos_c += ",foto_url_en_carnet"
+    creds = traer_todo(lambda: supabase.table("credenciales").select(campos_c).order("id"))
     por_clave = {c["persona_key"]: c for c in creds}
     salida = []
     for p_ in personas:
@@ -2570,7 +2573,11 @@ def envios_whatsapp_base(base_id):
         if not enlace:
             continue
         general = f"{APP_PUBLIC_URL}/?carnet=1"
-        salida.append({"cred_id": c["id"], "habilitaciones": int(c.get("habilitaciones") or 0), "nombre": nombre_completo(p_), "entregado": int(c.get("descargas") or 0) >= 1,
+        # Por actualizar: ya bajo su carnet alguna vez y ahora tiene una foto distinta a la que llevaba.
+        por_act = bool(foto_ok and p_.get("foto_url") and c.get("ultima_descarga")
+                       and (c.get("foto_url_en_carnet") or "") != p_["foto_url"])
+        salida.append({"cred_id": c["id"], "por_actualizar": por_act,
+                       "wa_act": enlace_whatsapp(p_.get("celular"), mensaje_carnet_actualizado_whatsapp(p_.get("nombres"), enlace)), "habilitaciones": int(c.get("habilitaciones") or 0), "nombre": nombre_completo(p_), "entregado": int(c.get("descargas") or 0) >= 1,
                        "cerrado": int(c.get("descargas") or 0) >= MAX_DESCARGAS,
                        "bloqueado": int(c.get("fallos_enlace") or 0) >= MAX_FALLOS_ENLACE,
                        "wa": enlace_whatsapp(p_.get("celular"), mensaje_carnet_whatsapp(p_, enlace)),
@@ -3694,6 +3701,21 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                 if (st.session_state.get("credencial_generada")
                         and st.session_state.get("credencial_dni") == str(integrante["dni"])):
                     panel_contacto("Persona de esta credencial", [integrante])
+                    # El enlace del numero abre el chat VACIO (solo es para contactar). Este si lleva el mensaje
+                    # con el enlace personal de descarga ya escrito.
+                    try:
+                        cred_wa = credencial_de_dni(integrante["dni"])
+                        if cred_wa and cred_wa.get("estado") == "vigente" and token_reproducible(integrante["dni"], cred_wa):
+                            enlace_p = enlace_descarga(integrante["dni"], cred_wa["id"])
+                            url_wa = enlace_whatsapp(integrante.get("celular"), mensaje_carnet_whatsapp(integrante, enlace_p)) if enlace_p else ""
+                            if url_wa:
+                                st.markdown(f"\U0001f4f2 [**Enviar el carnet por WhatsApp (con mensaje y enlace)**]({url_wa})")
+                                if int(cred_wa.get("descargas") or 0) >= MAX_DESCARGAS:
+                                    st.caption("Esta persona ya agot\u00f3 sus descargas. Habil\u00edtala en Credenciales \u2192 Generadas para que el enlace funcione.")
+                            else:
+                                st.caption("No se puede armar el mensaje de WhatsApp: falta un celular v\u00e1lido.")
+                    except Exception as e:
+                        logger.warning("No se pudo armar el WhatsApp de la credencial: %r", e)
                     st.image(st.session_state["credencial_generada"], caption="Vista previa")
                     nombre_archivo = st.session_state.get("credencial_nombre", "credencial")
                     st.download_button("Descargar credencial frontal (PNG)",
@@ -4048,8 +4070,10 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                             filas_wa = []
                             for f in listos[:200]:
                                 enlace_p = enlace_descarga(f["_dni"], f["_cred"]["id"])
-                                url_wa = enlace_whatsapp(f["_p"].get("celular"),
-                                                         mensaje_carnet_actualizado_whatsapp(f["Nombres"], enlace_p))
+                                texto_wa = (mensaje_carnet_actualizado_whatsapp(f["Nombres"], enlace_p)
+                                            if f["_cred"].get("ultima_descarga")
+                                            else mensaje_carnet_whatsapp(f["_p"], enlace_p))
+                                url_wa = enlace_whatsapp(f["_p"].get("celular"), texto_wa)
                                 etiqueta = f'{_html.escape(str(f["Apellidos"]))}, {_html.escape(str(f["Nombres"]))}'
                                 st.markdown(f"{etiqueta} · " + (f"[Enviar por WhatsApp]({url_wa})" if url_wa else "sin celular válido"))
                                 filas_wa.append({"Apellidos": f["Apellidos"], "Nombres": f["Nombres"], "DNI": f["DNI"],
@@ -4408,16 +4432,24 @@ if st.session_state.base_id is not None:
                         if msg_hab:
                             st.success(msg_hab)
                         ver_todos = st.checkbox("Mostrar tambi\u00e9n a quienes ya descargaron", key="base_wa_todos")
-                        lista_b = [e for e in envios_b if ver_todos or not e["entregado"]]
+                        n_por_act = sum(1 for e in envios_b if e["por_actualizar"])
+                        if n_por_act:
+                            st.info(f"\U0001f4f7 {n_por_act} persona(s) subieron su foto despu\u00e9s de descargar su carnet. "
+                                    "Env\u00edales el aviso de «carnet actualizado» para que lo descarguen de nuevo.")
+                        lista_b = [e for e in envios_b if ver_todos or not e["entregado"] or e["por_actualizar"]]
                         if not lista_b:
                             st.success("Todos los de tu base con carnet ya lo descargaron.")
                         for e in lista_b[:200]:
                             url_b = e["wa"]
                             col_a, col_b = st.columns([4, 2])
-                            if e["entregado"]:
+                            if e["entregado"] and not (e["por_actualizar"] and not e["cerrado"] and not e["bloqueado"]):
                                 col_a.markdown(f"\u2705 {_html.escape(e['nombre'])} \u00b7 Entregado" + (" (cerrado)" if e["cerrado"] else ""))
                             elif e["bloqueado"]:
                                 col_a.markdown(f"\U0001f512 {_html.escape(e['nombre'])} \u00b7 Link bloqueado por DNI incorrecto")
+                            elif e["por_actualizar"]:
+                                enlace_txt = (f"[Enviar aviso de carnet actualizado]({e['wa_act']})"
+                                              if e["wa_act"] else "sin celular v\u00e1lido")
+                                col_a.markdown(f"\U0001f4f7 {_html.escape(e['nombre'])} \u00b7 {enlace_txt}")
                             else:
                                 enlace_txt = f"[Enviar por WhatsApp]({url_b})" if url_b else "sin celular v\u00e1lido"
                                 col_a.markdown(f"{_html.escape(e['nombre'])} \u00b7 {enlace_txt}")
