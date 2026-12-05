@@ -1197,6 +1197,51 @@ def foto_revision_disponible():
         _REVISION_OK = False
     return _REVISION_OK
  
+SQL_CONFIGURACION = ("create table if not exists configuracion (clave text primary key, valor text);\n"
+                     "notify pgrst, 'reload schema';")
+
+def estado_registro():
+    """(cerrado, disponible). 'cerrado' = el administrador cerro el registro para todas las bases.
+    'disponible' = existe la tabla de configuracion; si no existe, el registro sigue abierto como siempre."""
+    try:
+        r = (supabase.table("configuracion").select("valor").eq("clave", "registro_cerrado")
+             .limit(1).execute().data or [])
+        return (bool(r) and str(r[0].get("valor")) == "1"), True
+    except Exception:
+        return False, False
+
+def registro_cerrado():
+    return estado_registro()[0]
+
+def fijar_registro_cerrado(cerrado):
+    supabase.table("configuracion").upsert({"clave": "registro_cerrado", "valor": "1" if cerrado else "0"}).execute()
+
+SQL_CARNET_DATOS = ("alter table credenciales add column if not exists datos_en_carnet text;\n"
+                    "notify pgrst, 'reload schema';")
+_CARNET_DATOS_OK = False
+def carnet_datos_disponible():
+    # Comprueba (una vez) si existe la columna que guarda con que datos se descargo cada carnet.
+    global _CARNET_DATOS_OK
+    if _CARNET_DATOS_OK:
+        return True
+    try:
+        supabase.table("credenciales").select("datos_en_carnet").limit(1).execute()
+        _CARNET_DATOS_OK = True
+    except Exception:
+        _CARNET_DATOS_OK = False
+    return _CARNET_DATOS_OK
+
+def huella_datos_carnet(persona, bases_dni):
+    """Resumen corto de los datos que lleva el carnet (nombres, apellidos, DNI, cargo, base(s), provincia y distrito).
+    Si alguno cambia, la huella cambia: asi se sabe que un carnet ya descargado quedo desactualizado."""
+    bases_dni = bases_dni or []
+    principal = next((b for b in bases_dni if b.get("id") == persona.get("base_id")), bases_dni[0] if bases_dni else {})
+    partes = [persona.get("nombres"), persona.get("apellidos"), persona.get("dni"), persona.get("cargo"),
+              " + ".join(sorted(str(b.get("nombre_base") or "") for b in bases_dni)),
+              principal.get("provincia"), principal.get("distrito")]
+    texto = "\x1f".join(" ".join(str(x or "").split()).upper() for x in partes)
+    return hashlib.sha256(texto.encode("utf-8")).hexdigest()[:16]
+
 _CARNET_FOTOS_OK = False
 SQL_CARNET_FOTOS = ("alter table integrantes_base add column if not exists foto_fecha timestamptz;\n"
                     "alter table credenciales add column if not exists foto_url_en_carnet text;\n"
@@ -2484,7 +2529,7 @@ def _armar_carnet_propio(dni):
               f'{nombre_archivo_seguro(persona.get("nombres", ""))}_{nombre_archivo_seguro(dni)}')
     return "ok", {"frente": frente, "reverso": reverso, "nombre": nombre,
                   "cred_id": cred["id"], "descargas": int(cred.get("descargas") or 0),
-                  "foto_url": persona.get("foto_url") or ""}
+                  "foto_url": persona.get("foto_url") or "", "huella": huella_datos_carnet(persona, info)}
 
 
 # ---------------------------------------------------------------------
@@ -2510,7 +2555,7 @@ def mensaje_carnet_whatsapp(integrante, enlace):
 def mensaje_carnet_actualizado_whatsapp(nombres, enlace):
     primer_nombre = (str(nombres or "").split() or [""])[0].title()
     saludo = f"Hola {primer_nombre}" if primer_nombre else "Hola"
-    return (f"{saludo}, ya actualizamos tu carnet con tu foto. "
+    return (f"{saludo}, ya actualizamos tu carnet. "
             f"Para descargarlo entra a este enlace y escribe tu DNI: {enlace}")
 
 MAX_DESCARGAS = 2   # veces que cada persona puede descargar su carnet. Al llegar a este numero queda ENTREGADO y todo se bloquea.
@@ -2558,9 +2603,27 @@ def envios_whatsapp_base(base_id):
     """Integrantes de una base con carnet vigente: links y enlaces de WhatsApp listos para enviar."""
     personas = cargar_integrantes(base_id)
     foto_ok = carnet_fotos_disponible()
-    campos_c = "id,persona_key,estado,token_hash,descargas,fallos_enlace,habilitaciones,ultima_descarga"
+    datos_ok = carnet_datos_disponible()
+    campos_c = "id,integrante_id,persona_key,estado,token_hash,descargas,fallos_enlace,habilitaciones,ultima_descarga"
     if foto_ok:
         campos_c += ",foto_url_en_carnet"
+    if datos_ok:
+        campos_c += ",datos_en_carnet"
+    # Bases de cada DNI (una persona puede estar en varias): hacen falta para comparar los datos del carnet.
+    bases_por_dni = {}
+    if datos_ok and personas:
+        try:
+            mapa_bases = {b["id"]: b for b in cargar_bases()}
+            dnis_b = list({str(x.get("dni", "")).strip() for x in personas if x.get("dni")})
+            for i in range(0, len(dnis_b), 100):
+                regs_d = (supabase.table("integrantes_base").select("dni,base_id")
+                          .in_("dni", dnis_b[i:i + 100]).execute().data or [])
+                for r_ in regs_d:
+                    b_ = mapa_bases.get(r_["base_id"])
+                    if b_:
+                        bases_por_dni.setdefault(str(r_["dni"]).strip(), []).append(b_)
+        except Exception:
+            datos_ok = False   # si falla, solo se comparan las fotos
     creds = traer_todo(lambda: supabase.table("credenciales").select(campos_c).order("id"))
     por_clave = {c["persona_key"]: c for c in creds}
     salida = []
@@ -2574,8 +2637,12 @@ def envios_whatsapp_base(base_id):
             continue
         general = f"{APP_PUBLIC_URL}/?carnet=1"
         # Por actualizar: ya bajo su carnet alguna vez y ahora tiene una foto distinta a la que llevaba.
-        por_act = bool(foto_ok and p_.get("foto_url") and c.get("ultima_descarga")
-                       and (c.get("foto_url_en_carnet") or "") != p_["foto_url"])
+        cambio_foto = bool(foto_ok and p_.get("foto_url") and c.get("ultima_descarga")
+                           and (c.get("foto_url_en_carnet") or "") != p_["foto_url"])
+        cambio_datos = bool(datos_ok and c.get("ultima_descarga") and c.get("datos_en_carnet")
+                            and str(c.get("integrante_id")) == str(p_.get("id"))
+                            and c["datos_en_carnet"] != huella_datos_carnet(p_, bases_por_dni.get(d, [])))
+        por_act = cambio_foto or cambio_datos
         salida.append({"cred_id": c["id"], "por_actualizar": por_act,
                        "wa_act": enlace_whatsapp(p_.get("celular"), mensaje_carnet_actualizado_whatsapp(p_.get("nombres"), enlace)), "habilitaciones": int(c.get("habilitaciones") or 0), "nombre": nombre_completo(p_), "entregado": int(c.get("descargas") or 0) >= 1,
                        "cerrado": int(c.get("descargas") or 0) >= MAX_DESCARGAS,
@@ -2646,6 +2713,8 @@ def _contar_descarga(cred_id, clave):
         if d_ is not None and carnet_fotos_disponible():
             # "" = se descargo sin foto; si no, la URL de la foto que llevaba el carnet.
             cambios["foto_url_en_carnet"] = d_.get("foto_url") or ""
+        if d_ is not None and d_.get("huella") and carnet_datos_disponible():
+            cambios["datos_en_carnet"] = d_["huella"]
         supabase.table("credenciales").update(cambios).eq("id", cred_id).execute()
     except Exception:
         logger.exception("No se pudo registrar la descarga del carnet")
@@ -2925,7 +2994,7 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
         sub = ""
         sub_opciones = {
             "Bases": ["Integrantes", "Crear base", "Administrar"],
-            "Credenciales": ["Una persona", "Varias personas", "Generadas", "Entregas", "Actualizar con foto"],
+            "Credenciales": ["Una persona", "Varias personas", "Generadas", "Entregas", "Actualizar carnets"],
         }
         if panel in sub_opciones:
             st.markdown('<div class="sidebar-section-label">Sección</div>', unsafe_allow_html=True)
@@ -2941,7 +3010,7 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                 "Varias personas": "👥  Varias personas",
                 "Generadas": "📋  Generadas",
                 "Entregas": "📦  Entregas",
-                "Actualizar con foto": "📷  Actualizar con foto",
+                "Actualizar carnets": "🔄  Actualizar carnets",
             }
             sub = st.radio(
                 "Submenú",
@@ -3075,6 +3144,42 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                                  [(x["Base"], x["Total de integrantes"]) for x in datos_resumen], st.session_state["admin_degradados"][1])
         except Exception as e:
             error_supabase("No se pudo generar el resumen estadístico.", e)
+
+    if panel == "Bases":
+        cerrado_reg, cfg_ok = estado_registro()
+        st.markdown("**Registro de integrantes por las bases**")
+        if not cfg_ok:
+            st.info("Para poder cerrar el registro, ejecuta una vez este SQL en Supabase (SQL Editor) y vuelve a abrir esta pantalla.")
+            st.code(SQL_CONFIGURACION, language="sql")
+        elif cerrado_reg:
+            st.error("\U0001f512 El registro está CERRADO: los responsables de base ya no pueden agregar ni editar integrantes. "
+                     "Siguen pudiendo enviar los enlaces de carnets y descargar sus listas. Tú puedes seguir editando desde aquí.")
+            if st.button("Reabrir el registro para todas las bases", key="reg_reabrir"):
+                try:
+                    fijar_registro_cerrado(False)
+                    st.rerun()
+                except Exception as e:
+                    error_supabase("No se pudo reabrir el registro.", e)
+        else:
+            st.success("\U0001f7e2 El registro está ABIERTO: los responsables de base pueden agregar y editar integrantes.")
+            if not st.session_state.get("reg_confirmar_cierre"):
+                if st.button("Cerrar el registro para todas las bases", type="primary", key="reg_cerrar"):
+                    st.session_state["reg_confirmar_cierre"] = True
+                    st.rerun()
+            else:
+                st.warning("¿Seguro? Los responsables de base no podrán agregar ni editar integrantes hasta que lo reabras.")
+                cc1, cc2 = st.columns(2)
+                if cc1.button("Sí, cerrar ahora", type="primary", key="reg_cerrar_si"):
+                    try:
+                        fijar_registro_cerrado(True)
+                        st.session_state.pop("reg_confirmar_cierre", None)
+                        st.rerun()
+                    except Exception as e:
+                        error_supabase("No se pudo cerrar el registro.", e)
+                if cc2.button("Cancelar", key="reg_cerrar_no"):
+                    st.session_state.pop("reg_confirmar_cierre", None)
+                    st.rerun()
+        st.divider()
 
     if panel == "Bases" and sub == "Crear base":
         st.subheader("Crear una base o comando")
@@ -3933,43 +4038,61 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
             except Exception as e:
                 error_supabase("No se pudo completar la generaci\u00f3n de varias credenciales.", e)
  
-    if panel == "Credenciales" and sub == "Actualizar con foto":
-        st.subheader("\U0001f4f7 Fotos subidas y carnets por actualizar")
-        st.caption("Aquí ves quién ya subió su foto y a quién hay que actualizarle el carnet. "
-                   "El carnet se arma con la foto actual cada vez que se descarga, con el mismo QR de siempre.")
+    if panel == "Credenciales" and sub == "Actualizar carnets":
+        st.subheader("\U0001f504 Carnets por actualizar")
+        st.caption("Aquí ves a quién hay que actualizarle el carnet porque cambió su foto o sus datos (nombres, apellidos, DNI, "
+                   "cargo o nombre de la base). El carnet se arma con los datos actuales cada vez que se descarga, con el mismo QR de siempre.")
         if not carnet_fotos_disponible():
             st.info("Para usar esta sección, ejecuta una vez este SQL en Supabase (SQL Editor) y vuelve a abrir esta pantalla.")
-            st.code(SQL_CARNET_FOTOS, language="sql")
+            st.code(SQL_CARNET_FOTOS + "\n" + SQL_CARNET_DATOS, language="sql")
         else:
+            datos_ok_af = carnet_datos_disponible()
+            if not datos_ok_af:
+                st.info("Por ahora solo avisa cuando cambia la foto. Para que también avise cuando cambien nombres, apellidos, DNI, "
+                        "cargo o base, ejecuta este SQL una vez en Supabase:")
+                st.code(SQL_CARNET_DATOS, language="sql")
             try:
                 msg_af = st.session_state.pop("msg_act_foto", None)
                 if msg_af:
                     st.success(msg_af)
                 mapa_b = {b["id"]: b for b in cargar_bases()}
                 gente = traer_todo(lambda: supabase.table("integrantes_base")
-                                   .select("id,base_id,nombres,apellidos,dni,celular,foto_url,foto_estado,foto_fecha")
+                                   .select("id,base_id,nombres,apellidos,dni,celular,cargo,foto_url,foto_estado,foto_fecha")
                                    .order("apellidos").order("id"))
                 creds_af = traer_todo(lambda: supabase.table("credenciales")
-                                      .select("id,integrante_id,persona_key,estado,token_hash,descargas,ultima_descarga,foto_url_en_carnet")
+                                      .select("id,integrante_id,persona_key,estado,token_hash,descargas,ultima_descarga,foto_url_en_carnet"
+                                              + (",datos_en_carnet" if datos_ok_af else ""))
                                       .order("id"))
                 por_clave_af = {c["persona_key"]: c for c in creds_af}
+                por_id_af = {str(p_["id"]): p_ for p_ in gente}
+                bases_dni_af = {}
+                for p_ in gente:
+                    b_ = mapa_b.get(p_.get("base_id"))
+                    if b_:
+                        bases_dni_af.setdefault(str(p_.get("dni", "")).strip(), []).append(b_)
                 filas_af = []
                 for p_ in gente:
-                    if not p_.get("foto_url"):
-                        continue
                     d = str(p_.get("dni", "")).strip()
                     c = por_clave_af.get(clave_persona(d)) or por_clave_af.get(clave_persona_legacy(d))
                     n_desc = int((c or {}).get("descargas") or 0)
+                    # El carnet se arma con los datos y la foto del registro con el que se emitió la credencial.
+                    fila_cred_af = por_id_af.get(str((c or {}).get("integrante_id"))) or p_
+                    cambios_af = []
                     if not c:
                         situacion = "Sin carnet"
                     elif c.get("estado") != "vigente":
                         situacion = "Carnet revocado"
+                    elif fila_cred_af is not p_:
+                        situacion = "Ver el otro registro"
                     elif n_desc == 0:
                         situacion = "Pendiente de descarga"
-                    elif (c.get("foto_url_en_carnet") or "") == p_["foto_url"]:
-                        situacion = "Al día"
                     else:
-                        situacion = "Actualizar"
+                        if p_.get("foto_url") and (c.get("foto_url_en_carnet") or "") != p_["foto_url"]:
+                            cambios_af.append("foto")
+                        if (datos_ok_af and c.get("datos_en_carnet")
+                                and c["datos_en_carnet"] != huella_datos_carnet(p_, bases_dni_af.get(d, []))):
+                            cambios_af.append("datos")
+                        situacion = "Actualizar" if cambios_af else "Al día"
                     fecha_f = ""
                     if p_.get("foto_fecha"):
                         try:
@@ -3980,16 +4103,17 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                             fecha_f = str(p_["foto_fecha"])[:16]
                     filas_af.append({
                         "_dni": d, "_cred": c, "_p": p_, "_ord": str(p_.get("foto_fecha") or ""),
-                        "Foto": p_["foto_url"],
+                        "Foto": p_.get("foto_url") or None,
                         "Apellidos": p_.get("apellidos", ""), "Nombres": p_.get("nombres", ""), "DNI": d,
                         "Base": mapa_b.get(p_.get("base_id"), {}).get("nombre_base", ""),
                         "Foto subida": fecha_f or "—",
                         "Revisión de foto": (p_.get("foto_estado") or "pendiente").capitalize(),
                         "Situación del carnet": situacion,
+                        "Qué cambió": " y ".join(cambios_af).capitalize(),
                         "Descargas": f"{n_desc} de {MAX_DESCARGAS}" if c else "",
                     })
                 total_gente = len(gente)
-                n_con = len(filas_af)
+                n_con = sum(1 for f in filas_af if f["Foto"])
                 n_act = sum(1 for f in filas_af if f["Situación del carnet"] == "Actualizar")
                 n_ok = sum(1 for f in filas_af if f["Situación del carnet"] == "Al día")
                 m1, m2, m3, m4 = st.columns(4)
@@ -4041,23 +4165,24 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                         st.download_button("Descargar DNI repetidos (Excel)",
                                            excel_bytes(df_rep, "DNI repetidos", titulo="DNI repetidos en varias bases"),
                                            "dni_repetidos.xlsx", MIME_XLSX, key="dl_dni_repetidos")
-                if not n_con:
-                    st.info("Todavía nadie ha subido su foto.")
+                if not filas_af:
+                    st.info("Todavía no hay integrantes registrados.")
                 else:
                     f1, f2 = st.columns(2)
                     base_af = f1.selectbox("Base", ["Todas"] + sorted({f["Base"] for f in filas_af}), key="af_base")
                     sit_af = f2.selectbox("Situación del carnet",
-                                          ["Todas", "Actualizar", "Pendiente de descarga", "Al día", "Sin carnet", "Carnet revocado"],
+                                          ["Todas", "Actualizar", "Pendiente de descarga", "Al día", "Sin carnet", "Carnet revocado", "Ver el otro registro"],
                                           key="af_sit")
                     busca_af = st.text_input("Buscar por nombre o DNI", key="af_buscar").strip().lower()
                     vistas_af = [f for f in filas_af
                                  if (base_af == "Todas" or f["Base"] == base_af)
                                  and (sit_af == "Todas" or f["Situación del carnet"] == sit_af)
                                  and (not busca_af or busca_af in f"{f['Apellidos']} {f['Nombres']} {f['DNI']}".lower())]
-                    # Las fotos subidas más recientemente primero (las antiguas, sin fecha, al final).
+                    # Primero los que hay que actualizar; luego las fotos subidas más recientemente.
                     vistas_af.sort(key=lambda f: f["_ord"], reverse=True)
+                    vistas_af.sort(key=lambda f: f["Situación del carnet"] != "Actualizar")
                     cols_af = ["Foto", "Apellidos", "Nombres", "DNI", "Base", "Foto subida",
-                               "Revisión de foto", "Situación del carnet", "Descargas"]
+                               "Revisión de foto", "Situación del carnet", "Qué cambió", "Descargas"]
                     st.write(f"**{len(vistas_af)}** persona(s)")
                     if vistas_af:
                         df_af = pd.DataFrame(vistas_af)[cols_af]
@@ -4069,9 +4194,10 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                                            excel_bytes(df_af.drop(columns=["Foto"]), "Fotos y carnets",
                                                        titulo="Fotos subidas y estado del carnet"),
                                            "fotos_y_carnets.xlsx", MIME_XLSX, key="dl_fotos_carnets")
-                    st.caption("«Actualizar»: ya descargó su carnet antes de tener esta foto (o antes de que se registrara con qué foto). "
-                               "«Pendiente de descarga»: aún no lo baja, así que saldrá con su foto sin hacer nada más. "
-                               "«Sin carnet»: saldrá con su foto cuando generes su credencial.")
+                    st.caption("«Actualizar»: ya descargó su carnet y desde entonces cambió su foto o sus datos (la columna «Qué cambió» lo dice). "
+                               "«Pendiente de descarga»: aún no lo baja, así que saldrá con lo último sin hacer nada más. "
+                               "«Sin carnet»: saldrá con lo último cuando generes su carnet. "
+                               "Los cambios de datos solo se detectan en carnets descargados después de activar esta función.")
 
                     # ---- Habilitar de nuevo a quienes necesitan el carnet actualizado ----
                     por_actualizar = [f for f in vistas_af if f["Situación del carnet"] == "Actualizar"]
@@ -4400,63 +4526,70 @@ if st.session_state.base_id is not None:
     base_id = st.session_state.base_id
     st.markdown(f'<div class="chip"><span class="dot"></span>{_html.escape(str(st.session_state.base_nombre))} \u00b7 {_html.escape(str(st.session_state.base_provincia))} / {_html.escape(str(st.session_state.base_distrito))}</div>', unsafe_allow_html=True)
     st.subheader("Integrantes de tu base")
+    reg_cerrado_b = registro_cerrado()
+    if reg_cerrado_b:
+        st.warning("\U0001f512 El registro de integrantes está cerrado. Ya no se pueden agregar ni editar datos. "
+                   "Si necesitas corregir algo, avisa al administrador. Puedes seguir enviando los enlaces de carnets y descargando tus listas.")
     with st.expander("Agregar integrante", expanded=False):
-        with st.form("form_integrante", clear_on_submit=True):
-            nombres = st.text_input("Nombres")
-            apellidos = st.text_input("Apellidos")
-            dni = st.text_input("DNI (8 d\u00edgitos)")
-            celular = st.text_input("Celular (9 a 15 d\u00edgitos)")
-            cargo_sel = st.selectbox("Cargo o condici\u00f3n", CARGOS)
-            cargo_otro = st.text_input("Especifica el cargo") if cargo_sel == "Otro" else ""
-            foto = st.file_uploader("Subir fotograf\u00eda tama\u00f1o carnet (opcional)", type=["jpg", "jpeg", "png"])
-            consentimiento = st.checkbox("Confirmo que la persona fue informada y autoriz\u00f3 el registro de sus datos y fotograf\u00eda, "
-                "y que su nombre, cargo y fotograf\u00eda se mostrar\u00e1n al escanear su credencial.")
-            guardar = st.form_submit_button("Guardar integrante")
-        if guardar:
-            cargo_final = cargo_otro.strip() if cargo_sel == "Otro" else cargo_sel
-            if not nombres.strip() or not apellidos.strip():
-                st.warning("Completa nombres y apellidos.")
-            elif not re.fullmatch(r"\d{8}", dni.strip()):
-                st.warning("El DNI debe tener 8 d\u00edgitos.")
-            elif not re.fullmatch(r"\+?\d{9,15}", celular.strip()):
-                st.warning("Celular inv\u00e1lido.")
-            elif cargo_sel == "Otro" and not cargo_final:
-                st.warning("Especifica el cargo.")
-            elif not consentimiento:
-                st.warning("Confirma que existe autorizaci\u00f3n.")
-            elif foto is not None and foto.size > MAX_IMG_BYTES:
-                st.warning("La fotograf\u00eda debe pesar menos de 8 MB.")
-            else:
-                try:
-                    duplicado = (supabase.table("integrantes_base").select("id")
-                                 .eq("base_id", base_id).eq("dni", dni.strip()).limit(1).execute().data or [])
-                    if duplicado:
-                        st.error("Ese DNI ya est\u00e1 registrado en esta base.")
-                    else:
-                        url_foto = None
-                        extra_foto = {}
-                        if foto is not None:
-                            # La imagen se revalida y se recomprime (sin metadatos/GPS),
-                            # y el nombre del archivo ya no contiene el DNI.
-                            datos_foto = procesar_foto(foto)
-                            path = f"{base_id}/{uuid.uuid4().hex}.jpg"
-                            url_foto = subir_archivo(BUCKET_FOTOS, path, datos_foto, "image/jpeg")
-                            if foto_revision_disponible():
-                                extra_foto = {"foto_estado": "pendiente", "foto_aviso": aviso_de_rostro(datos_foto)}
-                            if carnet_fotos_disponible():
-                                extra_foto["foto_fecha"] = datetime.now(timezone.utc).isoformat()
-                        supabase.table("integrantes_base").insert({
-                            "base_id": base_id, "nombres": nombres.strip(),
-                            "apellidos": apellidos.strip(), "dni": dni.strip(),
-                            "celular": celular.strip(), "cargo": cargo_final,
-                            "foto_url": url_foto, **extra_foto
-                        }).execute()
-                        st.success("Integrante registrado.")
-                        st.rerun()
-                except ValueError as ve:
-                    st.warning(str(ve))
-                except Exception as e:
-                    error_supabase("No se pudo guardar el integrante.", e)
+        if reg_cerrado_b:
+            st.info('🔒 El registro está cerrado. Ya no se pueden agregar ni editar integrantes.')
+        else:
+            with st.form("form_integrante", clear_on_submit=True):
+                nombres = st.text_input("Nombres")
+                apellidos = st.text_input("Apellidos")
+                dni = st.text_input("DNI (8 d\u00edgitos)")
+                celular = st.text_input("Celular (9 a 15 d\u00edgitos)")
+                cargo_sel = st.selectbox("Cargo o condici\u00f3n", CARGOS)
+                cargo_otro = st.text_input("Especifica el cargo") if cargo_sel == "Otro" else ""
+                foto = st.file_uploader("Subir fotograf\u00eda tama\u00f1o carnet (opcional)", type=["jpg", "jpeg", "png"])
+                consentimiento = st.checkbox("Confirmo que la persona fue informada y autoriz\u00f3 el registro de sus datos y fotograf\u00eda, "
+                    "y que su nombre, cargo y fotograf\u00eda se mostrar\u00e1n al escanear su credencial.")
+                guardar = st.form_submit_button("Guardar integrante")
+            if guardar:
+                cargo_final = cargo_otro.strip() if cargo_sel == "Otro" else cargo_sel
+                if not nombres.strip() or not apellidos.strip():
+                    st.warning("Completa nombres y apellidos.")
+                elif not re.fullmatch(r"\d{8}", dni.strip()):
+                    st.warning("El DNI debe tener 8 d\u00edgitos.")
+                elif not re.fullmatch(r"\+?\d{9,15}", celular.strip()):
+                    st.warning("Celular inv\u00e1lido.")
+                elif cargo_sel == "Otro" and not cargo_final:
+                    st.warning("Especifica el cargo.")
+                elif not consentimiento:
+                    st.warning("Confirma que existe autorizaci\u00f3n.")
+                elif foto is not None and foto.size > MAX_IMG_BYTES:
+                    st.warning("La fotograf\u00eda debe pesar menos de 8 MB.")
+                else:
+                    try:
+                        duplicado = (supabase.table("integrantes_base").select("id")
+                                     .eq("base_id", base_id).eq("dni", dni.strip()).limit(1).execute().data or [])
+                        if duplicado:
+                            st.error("Ese DNI ya est\u00e1 registrado en esta base.")
+                        else:
+                            url_foto = None
+                            extra_foto = {}
+                            if foto is not None:
+                                # La imagen se revalida y se recomprime (sin metadatos/GPS),
+                                # y el nombre del archivo ya no contiene el DNI.
+                                datos_foto = procesar_foto(foto)
+                                path = f"{base_id}/{uuid.uuid4().hex}.jpg"
+                                url_foto = subir_archivo(BUCKET_FOTOS, path, datos_foto, "image/jpeg")
+                                if foto_revision_disponible():
+                                    extra_foto = {"foto_estado": "pendiente", "foto_aviso": aviso_de_rostro(datos_foto)}
+                                if carnet_fotos_disponible():
+                                    extra_foto["foto_fecha"] = datetime.now(timezone.utc).isoformat()
+                            supabase.table("integrantes_base").insert({
+                                "base_id": base_id, "nombres": nombres.strip(),
+                                "apellidos": apellidos.strip(), "dni": dni.strip(),
+                                "celular": celular.strip(), "cargo": cargo_final,
+                                "foto_url": url_foto, **extra_foto
+                            }).execute()
+                            st.success("Integrante registrado.")
+                            st.rerun()
+                    except ValueError as ve:
+                        st.warning(str(ve))
+                    except Exception as e:
+                        error_supabase("No se pudo guardar el integrante.", e)
     try:
         filas = cargar_integrantes(base_id)
         st.metric("Total de integrantes", len(filas))
@@ -4504,7 +4637,7 @@ if st.session_state.base_id is not None:
                         ver_todos = st.checkbox("Mostrar tambi\u00e9n a quienes ya descargaron", key="base_wa_todos")
                         n_por_act = sum(1 for e in envios_b if e["por_actualizar"])
                         if n_por_act:
-                            st.info(f"\U0001f4f7 {n_por_act} persona(s) subieron su foto despu\u00e9s de descargar su carnet. "
+                            st.info(f"\U0001f4f7 {n_por_act} persona(s) tienen cambios (foto o datos) despu\u00e9s de haber descargado su carnet. "
                                     "Env\u00edales el aviso de «carnet actualizado» para que lo descarguen de nuevo.")
                         lista_b = [e for e in envios_b if ver_todos or not e["entregado"] or e["por_actualizar"]]
                         if not lista_b:
@@ -4538,55 +4671,58 @@ if st.session_state.base_id is not None:
                 except Exception as e:
                     error_supabase("No se pudo cargar la entrega de carnets.", e)
             with st.expander("Editar integrante", expanded=False):
-                msg_ed = st.session_state.pop("msg_edit_base", None)
-                if msg_ed:
-                    st.success(msg_ed)
-                opc_ed = {f'{f.get("apellidos", "")}, {f.get("nombres", "")} \u00b7 {f.get("dni", "")}': f for f in filas}
-                sel_ed = st.selectbox("Integrante", list(opc_ed.keys()), key="base_ed_sel")
-                m = opc_ed[sel_ed]
-                mid = m["id"]
-                if m.get("foto_url"):
-                    st.image(m["foto_url"], width=110)
-                _est_m, _mot_m = _estados.get(mid, ("", None))
-                if not m.get("foto_url"):
-                    st.info(_texto_foto_pendiente(_est_m, _mot_m))
-                elif _est_m == "pendiente":
-                    st.caption("Foto en revisión del administrador.")
-                st.caption("El DNI no se puede cambiar aqu\u00ed. Si hay un error en el DNI, avisa al administrador.")
-                cargo_act = m.get("cargo") or ""
-                with st.form(f"base_form_ed_{mid}"):
-                    e_nom = st.text_input("Nombres", value=m.get("nombres", ""), key=f"base_en_{mid}")
-                    e_ape = st.text_input("Apellidos", value=m.get("apellidos", ""), key=f"base_ea_{mid}")
-                    e_cel = st.text_input("Celular (9 a 15 d\u00edgitos)", value=str(m.get("celular", "")), key=f"base_ec_{mid}")
-                    e_csel = st.selectbox("Cargo o condici\u00f3n", CARGOS, key=f"base_cs_{mid}",
-                                          index=CARGOS.index(cargo_act) if cargo_act in CARGOS else len(CARGOS) - 1)
-                    e_otro = st.text_input("Si elegiste \u00abOtro\u00bb, especifica el cargo", key=f"base_co_{mid}",
-                                           value="" if cargo_act in CARGOS else cargo_act)
-                    e_foto = st.file_uploader("Cambiar fotograf\u00eda (opcional)" if m.get("foto_url") else "Subir fotograf\u00eda tama\u00f1o carnet",
-                                              type=["jpg", "jpeg", "png"], key=f"base_ef_{mid}")
-                    guardar_ed = st.form_submit_button("Guardar cambios")
-                if guardar_ed:
-                    cargo_final = e_otro.strip() if e_csel == "Otro" else e_csel
-                    if not e_nom.strip() or not e_ape.strip():
-                        st.warning("Completa nombres y apellidos.")
-                    elif not re.fullmatch(r"\+?\d{9,15}", e_cel.strip()):
-                        st.warning("Celular inv\u00e1lido.")
-                    elif e_csel == "Otro" and not cargo_final:
-                        st.warning("Especifica el cargo.")
-                    elif e_foto is not None and e_foto.size > MAX_IMG_BYTES:
-                        st.warning("La fotograf\u00eda debe pesar menos de 8 MB.")
-                    else:
-                        try:
-                            guardar_edicion_integrante(m, {
-                                "nombres": e_nom.strip(), "apellidos": e_ape.strip(), "dni": str(m["dni"]).strip(),
-                                "celular": e_cel.strip(), "cargo": cargo_final, "base_id": base_id,
-                            }, e_foto, False)
-                            st.session_state["msg_edit_base"] = "Datos del integrante actualizados."
-                            st.rerun()
-                        except ValueError as ve:
-                            st.warning(str(ve))
-                        except Exception as e:
-                            error_supabase("No se pudo guardar los cambios.", e)
+                if reg_cerrado_b:
+                    st.info('🔒 El registro está cerrado. Ya no se pueden agregar ni editar integrantes.')
+                else:
+                    msg_ed = st.session_state.pop("msg_edit_base", None)
+                    if msg_ed:
+                        st.success(msg_ed)
+                    opc_ed = {f'{f.get("apellidos", "")}, {f.get("nombres", "")} \u00b7 {f.get("dni", "")}': f for f in filas}
+                    sel_ed = st.selectbox("Integrante", list(opc_ed.keys()), key="base_ed_sel")
+                    m = opc_ed[sel_ed]
+                    mid = m["id"]
+                    if m.get("foto_url"):
+                        st.image(m["foto_url"], width=110)
+                    _est_m, _mot_m = _estados.get(mid, ("", None))
+                    if not m.get("foto_url"):
+                        st.info(_texto_foto_pendiente(_est_m, _mot_m))
+                    elif _est_m == "pendiente":
+                        st.caption("Foto en revisión del administrador.")
+                    st.caption("El DNI no se puede cambiar aqu\u00ed. Si hay un error en el DNI, avisa al administrador.")
+                    cargo_act = m.get("cargo") or ""
+                    with st.form(f"base_form_ed_{mid}"):
+                        e_nom = st.text_input("Nombres", value=m.get("nombres", ""), key=f"base_en_{mid}")
+                        e_ape = st.text_input("Apellidos", value=m.get("apellidos", ""), key=f"base_ea_{mid}")
+                        e_cel = st.text_input("Celular (9 a 15 d\u00edgitos)", value=str(m.get("celular", "")), key=f"base_ec_{mid}")
+                        e_csel = st.selectbox("Cargo o condici\u00f3n", CARGOS, key=f"base_cs_{mid}",
+                                              index=CARGOS.index(cargo_act) if cargo_act in CARGOS else len(CARGOS) - 1)
+                        e_otro = st.text_input("Si elegiste \u00abOtro\u00bb, especifica el cargo", key=f"base_co_{mid}",
+                                               value="" if cargo_act in CARGOS else cargo_act)
+                        e_foto = st.file_uploader("Cambiar fotograf\u00eda (opcional)" if m.get("foto_url") else "Subir fotograf\u00eda tama\u00f1o carnet",
+                                                  type=["jpg", "jpeg", "png"], key=f"base_ef_{mid}")
+                        guardar_ed = st.form_submit_button("Guardar cambios")
+                    if guardar_ed:
+                        cargo_final = e_otro.strip() if e_csel == "Otro" else e_csel
+                        if not e_nom.strip() or not e_ape.strip():
+                            st.warning("Completa nombres y apellidos.")
+                        elif not re.fullmatch(r"\+?\d{9,15}", e_cel.strip()):
+                            st.warning("Celular inv\u00e1lido.")
+                        elif e_csel == "Otro" and not cargo_final:
+                            st.warning("Especifica el cargo.")
+                        elif e_foto is not None and e_foto.size > MAX_IMG_BYTES:
+                            st.warning("La fotograf\u00eda debe pesar menos de 8 MB.")
+                        else:
+                            try:
+                                guardar_edicion_integrante(m, {
+                                    "nombres": e_nom.strip(), "apellidos": e_ape.strip(), "dni": str(m["dni"]).strip(),
+                                    "celular": e_cel.strip(), "cargo": cargo_final, "base_id": base_id,
+                                }, e_foto, False)
+                                st.session_state["msg_edit_base"] = "Datos del integrante actualizados."
+                                st.rerun()
+                            except ValueError as ve:
+                                st.warning(str(ve))
+                            except Exception as e:
+                                error_supabase("No se pudo guardar los cambios.", e)
         else:
             st.info("Todav\u00eda no hay integrantes registrados.")
     except Exception as e:
