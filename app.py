@@ -1205,7 +1205,7 @@ ZONA_PE = timezone(timedelta(hours=-5))   # Peru: UTC-5, sin horario de verano
 
 def _config_registro():
     r = (supabase.table("configuracion").select("clave,valor")
-         .in_("clave", ["registro_cerrado", "registro_cierra_en"]).execute().data or [])
+         .in_("clave", ["registro_cerrado", "registro_cierra_en", "bases_habilitadas"]).execute().data or [])
     return {x["clave"]: x.get("valor") for x in r}
 
 def _leer_fecha_cierre(texto):
@@ -1214,6 +1214,42 @@ def _leer_fecha_cierre(texto):
         return dt if dt.tzinfo else dt.replace(tzinfo=ZONA_PE)
     except Exception:
         return None
+
+def _cerrado_general(cfg):
+    cerrado = str(cfg.get("registro_cerrado")) == "1"
+    cierre = _leer_fecha_cierre(cfg.get("registro_cierra_en")) if cfg.get("registro_cierra_en") else None
+    if cierre and datetime.now(timezone.utc) >= cierre:
+        cerrado = True
+    return cerrado
+
+def _bases_hab(cfg):
+    try:
+        return {str(x) for x in json.loads(cfg.get("bases_habilitadas") or "[]")}
+    except Exception:
+        return set()
+
+def estado_registro_base(base_id):
+    """(cerrado_para_esta_base, habilitada_por_excepcion). Con el registro cerrado en general, una base
+    que el administrador dejo habilitada puede seguir agregando y editando integrantes."""
+    try:
+        cfg = _config_registro()
+    except Exception:
+        return False, False
+    if not _cerrado_general(cfg):
+        return False, False
+    if str(base_id) in _bases_hab(cfg):
+        return False, True
+    return True, False
+
+def bases_habilitadas():
+    try:
+        return _bases_hab(_config_registro())
+    except Exception:
+        return set()
+
+def fijar_bases_habilitadas(ids):
+    supabase.table("configuracion").upsert(
+        {"clave": "bases_habilitadas", "valor": json.dumps(sorted(str(i) for i in ids))}).execute()
 
 def estado_registro():
     """(cerrado, disponible). 'cerrado' = cerrado a mano por el administrador, o ya llego la hora programada.
@@ -3240,6 +3276,21 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                         st.rerun()
                     except Exception as e:
                         error_supabase("No se pudo programar el cierre.", e)
+        if cfg_ok:
+            with st.expander("Habilitar bases específicas aunque el registro esté cerrado", expanded=cerrado_reg):
+                try:
+                    mapa_bh = {str(b["id"]): b for b in sorted(cargar_bases(), key=lambda x: str(x.get("nombre_base", "")))}
+                    actuales_bh = [i for i in sorted(bases_habilitadas()) if i in mapa_bh]
+                    elegidas_bh = st.multiselect(
+                        "Bases habilitadas", options=list(mapa_bh.keys()), default=actuales_bh, key="reg_bases_hab",
+                        format_func=lambda i: f'{mapa_bh[i].get("nombre_base", "")} \u2014 {mapa_bh[i].get("provincia", "")}/{mapa_bh[i].get("distrito", "")}')
+                    st.caption("Estas bases pueden agregar y editar integrantes aunque el registro general esté cerrado. "
+                               "Quítalas de la lista cuando termine su plazo y guarda.")
+                    if st.button("Guardar bases habilitadas", key="reg_bases_hab_ok"):
+                        fijar_bases_habilitadas(elegidas_bh)
+                        st.success(f"Guardado: {len(elegidas_bh)} base(s) habilitada(s).")
+                except Exception as e:
+                    error_supabase("No se pudo guardar las bases habilitadas.", e)
         st.divider()
 
     if panel == "Bases" and sub == "Crear base":
@@ -4587,10 +4638,13 @@ if st.session_state.base_id is not None:
     base_id = st.session_state.base_id
     st.markdown(f'<div class="chip"><span class="dot"></span>{_html.escape(str(st.session_state.base_nombre))} \u00b7 {_html.escape(str(st.session_state.base_provincia))} / {_html.escape(str(st.session_state.base_distrito))}</div>', unsafe_allow_html=True)
     st.subheader("Integrantes de tu base")
-    reg_cerrado_b = registro_cerrado()
+    reg_cerrado_b, reg_excepcion_b = estado_registro_base(base_id)
     if reg_cerrado_b:
         st.warning("\U0001f512 El registro de integrantes está cerrado. Ya no se pueden agregar ni editar datos. "
                    "Si necesitas corregir algo, avisa al administrador. Puedes seguir enviando los enlaces de carnets y descargando tus listas.")
+    elif reg_excepcion_b:
+        st.success("\U0001f7e2 El administrador habilitó el registro para tu base. Puedes seguir agregando y editando integrantes "
+                   "hasta que se te avise.")
     else:
         _cierre_b = cierre_programado()
         if _cierre_b:
