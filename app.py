@@ -1200,21 +1200,57 @@ def foto_revision_disponible():
 SQL_CONFIGURACION = ("create table if not exists configuracion (clave text primary key, valor text);\n"
                      "notify pgrst, 'reload schema';")
 
+from datetime import timedelta, time as dt_time
+ZONA_PE = timezone(timedelta(hours=-5))   # Peru: UTC-5, sin horario de verano
+
+def _config_registro():
+    r = (supabase.table("configuracion").select("clave,valor")
+         .in_("clave", ["registro_cerrado", "registro_cierra_en"]).execute().data or [])
+    return {x["clave"]: x.get("valor") for x in r}
+
+def _leer_fecha_cierre(texto):
+    try:
+        dt = datetime.fromisoformat(str(texto).strip())
+        return dt if dt.tzinfo else dt.replace(tzinfo=ZONA_PE)
+    except Exception:
+        return None
+
 def estado_registro():
-    """(cerrado, disponible). 'cerrado' = el administrador cerro el registro para todas las bases.
+    """(cerrado, disponible). 'cerrado' = cerrado a mano por el administrador, o ya llego la hora programada.
     'disponible' = existe la tabla de configuracion; si no existe, el registro sigue abierto como siempre."""
     try:
-        r = (supabase.table("configuracion").select("valor").eq("clave", "registro_cerrado")
-             .limit(1).execute().data or [])
-        return (bool(r) and str(r[0].get("valor")) == "1"), True
+        cfg = _config_registro()
     except Exception:
         return False, False
+    cerrado = str(cfg.get("registro_cerrado")) == "1"
+    cierre = _leer_fecha_cierre(cfg.get("registro_cierra_en")) if cfg.get("registro_cierra_en") else None
+    if cierre and datetime.now(timezone.utc) >= cierre:
+        cerrado = True
+    return cerrado, True
 
 def registro_cerrado():
     return estado_registro()[0]
 
+def cierre_programado():
+    """Fecha y hora (con zona) a la que se cerrara solo el registro, o None si no hay nada programado."""
+    try:
+        txt = _config_registro().get("registro_cierra_en")
+        return _leer_fecha_cierre(txt) if txt else None
+    except Exception:
+        return None
+
+def texto_fecha_pe(dt):
+    dias = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+    d = dt.astimezone(ZONA_PE)
+    return f"{dias[d.weekday()]} {d.strftime('%d/%m/%Y')} a las {d.strftime('%H:%M')}"
+
 def fijar_registro_cerrado(cerrado):
     supabase.table("configuracion").upsert({"clave": "registro_cerrado", "valor": "1" if cerrado else "0"}).execute()
+
+def programar_cierre(dt=None):
+    """Programa el cierre automatico en 'dt'. Con None, quita la programacion."""
+    valor = dt.astimezone(ZONA_PE).isoformat() if dt else ""
+    supabase.table("configuracion").upsert({"clave": "registro_cierra_en", "valor": valor}).execute()
 
 SQL_CARNET_DATOS = ("alter table credenciales add column if not exists datos_en_carnet text;\n"
                     "notify pgrst, 'reload schema';")
@@ -3145,7 +3181,7 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
         except Exception as e:
             error_supabase("No se pudo generar el resumen estadístico.", e)
 
-    if panel == "Bases":
+    if panel == "Bases" and sub == "Integrantes":
         cerrado_reg, cfg_ok = estado_registro()
         st.markdown("**Registro de integrantes por las bases**")
         if not cfg_ok:
@@ -3157,6 +3193,7 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
             if st.button("Reabrir el registro para todas las bases", key="reg_reabrir"):
                 try:
                     fijar_registro_cerrado(False)
+                    programar_cierre(None)   # si no, volveria a cerrarse solo por la hora ya pasada
                     st.rerun()
                 except Exception as e:
                     error_supabase("No se pudo reabrir el registro.", e)
@@ -3179,6 +3216,30 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
                 if cc2.button("Cancelar", key="reg_cerrar_no"):
                     st.session_state.pop("reg_confirmar_cierre", None)
                     st.rerun()
+            st.markdown("**Programar el cierre automático**")
+            cierre_prog = cierre_programado()
+            if cierre_prog:
+                st.info(f"\u23f0 El registro se cerrará solo el {texto_fecha_pe(cierre_prog)} (hora de Perú).")
+                if st.button("Quitar la programación", key="reg_quitar_prog"):
+                    try:
+                        programar_cierre(None)
+                        st.rerun()
+                    except Exception as e:
+                        error_supabase("No se pudo quitar la programación.", e)
+            ahora_pe = datetime.now(ZONA_PE)
+            pf1, pf2 = st.columns(2)
+            fecha_cierre = pf1.date_input("Fecha de cierre", value=(ahora_pe + timedelta(days=1)).date(), key="reg_prog_fecha")
+            hora_cierre = pf2.time_input("Hora (Perú)", value=dt_time(12, 0), key="reg_prog_hora")
+            if st.button("Programar cierre", key="reg_prog_ok"):
+                dt_cierre = datetime.combine(fecha_cierre, hora_cierre, tzinfo=ZONA_PE)
+                if dt_cierre <= ahora_pe:
+                    st.error("Esa fecha y hora ya pasaron.")
+                else:
+                    try:
+                        programar_cierre(dt_cierre)
+                        st.rerun()
+                    except Exception as e:
+                        error_supabase("No se pudo programar el cierre.", e)
         st.divider()
 
     if panel == "Bases" and sub == "Crear base":
@@ -4530,6 +4591,11 @@ if st.session_state.base_id is not None:
     if reg_cerrado_b:
         st.warning("\U0001f512 El registro de integrantes está cerrado. Ya no se pueden agregar ni editar datos. "
                    "Si necesitas corregir algo, avisa al administrador. Puedes seguir enviando los enlaces de carnets y descargando tus listas.")
+    else:
+        _cierre_b = cierre_programado()
+        if _cierre_b:
+            st.info(f"\u23f0 El registro de integrantes cierra el {texto_fecha_pe(_cierre_b)} (hora de Perú). "
+                    "Después ya no se podrá agregar ni editar.")
     with st.expander("Agregar integrante", expanded=False):
         if reg_cerrado_b:
             st.info('🔒 El registro está cerrado. Ya no se pueden agregar ni editar integrantes.')
