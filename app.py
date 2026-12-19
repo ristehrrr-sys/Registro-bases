@@ -2909,7 +2909,7 @@ if token_qr:
             banner_verificacion("aviso", "Carnet no vigente", "Este carnet ya no est\u00e1 activo.")
         else:
             fila = (supabase.table("integrantes_base")
-                    .select("nombres,apellidos,cargo,base_id,dni,foto_url")
+                    .select("id,nombres,apellidos,cargo,base_id,dni,foto_url")
                     .eq("id", cred["integrante_id"]).limit(1).execute().data or [])
             if not fila:
                 st.warning("No se encontr\u00f3 el registro asociado.")
