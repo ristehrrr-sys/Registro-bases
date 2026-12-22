@@ -3043,7 +3043,7 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
 
         st.markdown('<div class="sidebar-section-label">Navegación</div>', unsafe_allow_html=True)
 
-        menu_opciones = ["Resumen", "Bases", "Fotos", "Reuniones", "Credenciales", "Exportar", "Plantillas"]
+        menu_opciones = ["Resumen", "Bases", "Buscar", "Fotos", "Reuniones", "Credenciales", "Exportar", "Plantillas"]
         if st.session_state.get("admin_menu_actual") not in menu_opciones:
             st.session_state.admin_menu_actual = "Resumen"
 
@@ -3054,6 +3054,7 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
             format_func=lambda x: {
                 "Resumen": "📊  Resumen",
                 "Bases": "👥  Bases",
+                "Buscar": "🔎  Buscar persona",
                 "Fotos": "📷  Revisar fotos",
                 "Reuniones": "📅  Reuniones",
                 "Credenciales": "🪪  Credenciales",
@@ -3536,6 +3537,87 @@ if st.session_state.admin_autenticado and st.session_state.es_admin:
         except Exception as e:
             error_supabase("No se pudo completar la acci\u00f3n de administraci\u00f3n.", e)
  
+    if panel == "Buscar":
+        st.subheader("🔎 Buscar persona")
+        st.caption("Escribe un nombre, un apellido o el DNI. Verás a qué base(s) pertenece y con quiénes está en cada una.")
+
+        def _norm_bp(t):
+            t = unicodedata.normalize("NFKD", str(t or "")).encode("ascii", "ignore").decode()
+            return re.sub(r"\s+", " ", t).strip().lower()
+
+        consulta_bp = st.text_input("Nombre, apellido o DNI", key="bp_texto",
+                                    placeholder="Ej.: Lucano  ·  Yara Lucano  ·  01221079")
+        texto_bp = _norm_bp(consulta_bp)
+        if len(texto_bp) < 3:
+            st.info("Escribe al menos 3 letras o números para buscar.")
+        else:
+            try:
+                bases_bp = {b["id"]: b for b in cargar_bases()}
+                todos_bp = cargar_integrantes()
+                personas_bp, por_base_bp, bases_de_dni = {}, {}, {}
+                for f in todos_bp:
+                    dni_f = str(f.get("dni") or "").strip()
+                    personas_bp.setdefault(dni_f or f"id-{f['id']}", []).append(f)
+                    por_base_bp.setdefault(f.get("base_id"), []).append(f)
+                    if dni_f:
+                        bases_de_dni.setdefault(dni_f, set()).add(f.get("base_id"))
+                palabras_bp = texto_bp.split()
+                hallados = []
+                for clave, regs in personas_bp.items():
+                    junto = _norm_bp(" ".join(nombre_completo(r) + " " + str(r.get("dni") or "") for r in regs))
+                    if all(p in junto for p in palabras_bp):
+                        hallados.append(regs)
+                hallados.sort(key=lambda regs: _norm_bp(f'{regs[0].get("apellidos", "")} {regs[0].get("nombres", "")}'))
+                en_varias = sum(1 for regs in hallados if len({r.get("base_id") for r in regs}) > 1)
+                if not hallados:
+                    st.info("No se encontró a nadie con esos datos.")
+                else:
+                    m1, m2 = st.columns(2)
+                    m1.metric("Personas encontradas", len(hallados))
+                    m2.metric("En más de una base", en_varias)
+                    MAX_BP = 25
+                    if len(hallados) > MAX_BP:
+                        st.caption(f"Se muestran las primeras {MAX_BP}. Escribe más datos (por ejemplo el nombre completo o el DNI) para afinar.")
+                    mostrar = hallados[:MAX_BP]
+                    for regs in mostrar:
+                        p = regs[0]
+                        ids_regs = {r["id"] for r in regs}
+                        ids_base = []
+                        for r in regs:
+                            if r.get("base_id") not in ids_base:
+                                ids_base.append(r.get("base_id"))
+                        n_b = len(ids_base)
+                        etiqueta = (f'{nombre_completo(p)} · DNI {p.get("dni") or "—"} · '
+                                    + (f"⚠️ {n_b} bases" if n_b > 1 else "1 base"))
+                        with st.expander(etiqueta, expanded=(len(mostrar) <= 3)):
+                            cel = next((r.get("celular") for r in regs if r.get("celular")), "")
+                            if cel:
+                                st.write(f"📱 {cel}")
+                            if n_b > 1:
+                                st.warning(f"Esta persona está registrada en {n_b} bases.")
+                            for bid in ids_base:
+                                b = bases_bp.get(bid, {})
+                                reg_b = next(r for r in regs if r.get("base_id") == bid)
+                                compas = [r for r in por_base_bp.get(bid, []) if r["id"] not in ids_regs]
+                                st.markdown(f'**🏠 {b.get("nombre_base") or "(base no encontrada)"}**')
+                                ubic = ubicacion_texto(b) if b else ""
+                                if ubic:
+                                    st.caption(ubic)
+                                st.write(f'Cargo en esta base: **{reg_b.get("cargo") or "—"}** · '
+                                         f'Compañeros en la base: **{len(compas)}**')
+                                if compas:
+                                    df_c = dataframe_integrantes(compas)
+                                    df_c["En otra base"] = [
+                                        "Sí" if len(bases_de_dni.get(str(c.get("dni") or "").strip(), ())) > 1 else ""
+                                        for c in compas]
+                                    st.dataframe(df_c, use_container_width=True, hide_index=True)
+                                else:
+                                    st.caption("No hay más integrantes registrados en esta base.")
+                                if bid != ids_base[-1]:
+                                    st.divider()
+            except Exception as e:
+                error_supabase("No se pudo realizar la búsqueda.", e)
+
     if panel == "Fotos":
         st.subheader("Revisar fotos")
         if not foto_revision_disponible():
